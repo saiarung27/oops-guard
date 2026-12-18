@@ -75,7 +75,7 @@ jobs:
           python3 -m pip install --quiet pyte pillow
           python3 demo/gif.py "$RUNNER_TEMP/demo.gif"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.os == 'ubuntu-latest'
         with:
           name: demo-gif
