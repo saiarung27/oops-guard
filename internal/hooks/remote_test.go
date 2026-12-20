@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -104,7 +105,11 @@ func TestGuardRemoteSettings(t *testing.T) {
 		t.Errorf("OOPS_DISABLE: %+v", d)
 	}
 	// Deletions outside the project and a push in one line: one question with both.
-	d = guardIn(t, proj, home, "rm -rf /srv/oops-test-x && git push")
+	other := "/srv/oops-test-x" // outside any temp folder, which Outside ignores
+	if runtime.GOOS == "windows" {
+		other = `C:\oops-test-x`
+	}
+	d = guardIn(t, proj, home, "rm -rf "+other+" && git push")
 	if d.Action != "ask" || !strings.Contains(d.Reason, "git push") || !strings.Contains(d.Reason, "can't bring back") {
 		t.Errorf("combined: %+v", d)
 	}
@@ -112,7 +117,7 @@ func TestGuardRemoteSettings(t *testing.T) {
 		t.Errorf("combined settings: %v", d.Settings)
 	}
 	// Either part denied makes the whole thing denied.
-	if d := guardIn(t, proj, home, "rm -rf /srv/oops-test-x && git push", "OOPS_OUTSIDE=deny"); d.Action != "deny" {
+	if d := guardIn(t, proj, home, "rm -rf "+other+" && git push", "OOPS_OUTSIDE=deny"); d.Action != "deny" {
 		t.Errorf("deny should win: %+v", d)
 	}
 }
