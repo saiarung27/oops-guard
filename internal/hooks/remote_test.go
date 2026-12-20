@@ -42,7 +42,9 @@ func TestGuardAsksBeforePushAndPublish(t *testing.T) {
 		if d.Action != "ask" || !strings.HasPrefix(d.Reason, "oops can't undo this: `") || !strings.Contains(d.Reason, c.want) {
 			t.Errorf("%q: want ask mentioning %q, got %+v", c.cmd, c.want, d)
 		}
-		if !strings.Contains(d.Reason, "oops only restores files in "+proj) {
+		// The project path is the resolved root, which on macOS is under
+		// /private (the temp folder is a symlink there), so match its end.
+		if !strings.Contains(d.Reason, "oops only restores files in ") || !strings.Contains(d.Reason, filepath.Base(proj)+" and databases on this machine") {
 			t.Errorf("%q: the reason should say what oops can restore: %q", c.cmd, d.Reason)
 		}
 	}
