@@ -19,6 +19,10 @@ import (
 type Segment struct {
 	Words     []string
 	Redirects []string // targets of >, >>, &>, 1>, 2> etc. ("" when unknown)
+	// Heredocs holds the bodies of here-documents (<<EOF ... EOF) and
+	// here-strings (<<< word) fed to this command. They are its input,
+	// not commands of the line, unless the command is a shell.
+	Heredocs []string
 }
 
 // Parsed is a whole command line.
@@ -40,16 +44,30 @@ var windowsPaths = runtime.GOOS == "windows"
 func Parse(line string) Parsed {
 	var p Parsed
 	var seg Segment
+	rs := []rune(line)
 	var word strings.Builder
 	inWord := false
 	pendingRedirect := false
+	pendingHereString := false
+	// Here-documents declared on the current line; their bodies start
+	// after the next newline. seg is the index of the segment they feed,
+	// -2 while that segment is still being read, -1 if it had no words.
+	type hereDoc struct {
+		delim string
+		strip bool // <<- strips leading tabs
+		seg   int
+	}
+	var docs []hereDoc
 
 	flushWord := func() {
 		if !inWord {
 			return
 		}
 		w := word.String()
-		if pendingRedirect {
+		if pendingHereString {
+			seg.Heredocs = append(seg.Heredocs, w)
+			pendingHereString = false
+		} else if pendingRedirect {
 			seg.Redirects = append(seg.Redirects, w)
 			pendingRedirect = false
 		} else {
@@ -64,13 +82,48 @@ func Parse(line string) Parsed {
 			seg.Redirects = append(seg.Redirects, "")
 			pendingRedirect = false
 		}
-		if len(seg.Words) > 0 || len(seg.Redirects) > 0 {
+		pendingHereString = false
+		idx := -1
+		if len(seg.Words) > 0 || len(seg.Redirects) > 0 || len(seg.Heredocs) > 0 {
+			idx = len(p.Segments)
 			p.Segments = append(p.Segments, seg)
+		}
+		for k := range docs {
+			if docs[k].seg == -2 {
+				docs[k].seg = idx
+			}
 		}
 		seg = Segment{}
 	}
+	// readBodies consumes the here-document bodies that start at rs[i]
+	// and returns the index of the last rune consumed.
+	readBodies := func(i int) int {
+		for _, d := range docs {
+			var body strings.Builder
+			for i < len(rs) {
+				j := i
+				for j < len(rs) && rs[j] != '\n' {
+					j++
+				}
+				line := strings.TrimSuffix(string(rs[i:j]), "\r")
+				i = j + 1
+				if d.strip {
+					line = strings.TrimLeft(line, "\t")
+				}
+				if line == d.delim {
+					break
+				}
+				body.WriteString(line)
+				body.WriteByte('\n')
+			}
+			if d.seg >= 0 && d.seg < len(p.Segments) {
+				p.Segments[d.seg].Heredocs = append(p.Segments[d.seg].Heredocs, body.String())
+			}
+		}
+		docs = nil
+		return i - 1
+	}
 
-	rs := []rune(line)
 	for i := 0; i < len(rs); i++ {
 		c := rs[i]
 		switch {
@@ -126,8 +179,54 @@ func Parse(line string) Parsed {
 			word.WriteRune(c)
 			inWord = true
 		case c == '<' && i+1 < len(rs) && rs[i+1] == '<':
-			p.Dynamic = true // here-document / here-string: body is unknowable here
+			// Here-document or here-string: the command's input. It makes
+			// the line Dynamic (a shell may run it), but it's not words.
+			p.Dynamic = true
+			flushWord()
+			if i+2 < len(rs) && rs[i+2] == '<' {
+				i += 2
+				pendingHereString = true
+				continue
+			}
 			i++
+			d := hereDoc{seg: -2}
+			if i+1 < len(rs) && rs[i+1] == '-' {
+				d.strip = true
+				i++
+			}
+			j := i + 1
+			for j < len(rs) && (rs[j] == ' ' || rs[j] == '\t') {
+				j++
+			}
+			var delim strings.Builder
+			for j < len(rs) && !strings.ContainsRune(" \t\n\r;&|<>()", rs[j]) {
+				switch rs[j] {
+				case '\'', '"': // 'EOF' and "EOF" quote the delimiter
+					q := rs[j]
+					j++
+					for j < len(rs) && rs[j] != q {
+						delim.WriteRune(rs[j])
+						j++
+					}
+				case '\\':
+					if j+1 < len(rs) {
+						j++
+						delim.WriteRune(rs[j])
+					}
+				default:
+					delim.WriteRune(rs[j])
+				}
+				j++
+			}
+			d.delim = delim.String()
+			i = min(j, len(rs)) - 1
+			if d.delim == "" || isDigits(d.delim) {
+				break // $((1<<2)) shifts; it isn't a here-document
+			}
+			docs = append(docs, d)
+		case c == '\n' && len(docs) > 0:
+			flushSeg()
+			i = readBodies(i + 1)
 		case c == ';' || c == '\n' || c == '\r':
 			flushSeg()
 		case c == '&':
@@ -203,11 +302,25 @@ func isDigits(s string) bool {
 	return true
 }
 
-// Name returns the command name of a segment with any leading variable
-// assignments, wrappers (env, time, nice, nohup, command, builtin, exec,
-// sudo, doas) and folder prefix removed, lower-cased, without .exe.
-// The remaining arguments are returned too.
-func (s Segment) Name() (string, []string) {
+// wrapperValueFlags lists, for each wrapper command, the options that
+// take a value (so "sudo -u deploy git push" runs git, not "deploy").
+var wrapperValueFlags = map[string][]string{
+	"env":     {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+	"sudo":    {"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user", "-T", "--command-timeout"},
+	"doas":    {"-u", "-C"},
+	"nice":    {"-n", "--adjustment"},
+	"time":    {"-f", "--format", "-o", "--output"},
+	"timeout": {"-s", "--signal", "-k", "--kill-after"},
+	"stdbuf":  {"-i", "--input", "-o", "--output", "-e", "--error"},
+	"ionice":  {"-c", "--class", "-n", "--classdata", "-p", "--pid"},
+	"exec":    {"-a"},
+	"nohup":   nil, "command": nil, "builtin": nil, "&": nil, ".": nil,
+}
+
+// Command returns the words of a segment from the command name on, with
+// leading variable assignments and wrappers (env, sudo, time, nice,
+// timeout, nohup, command, exec...) and their options removed.
+func (s Segment) Command() []string {
 	ws := s.Words
 	for len(ws) > 0 {
 		w := ws[0]
@@ -215,16 +328,66 @@ func (s Segment) Name() (string, []string) {
 			ws = ws[1:] // FOO=bar cmd
 			continue
 		}
-		switch base(w) {
-		case "env", "time", "nice", "nohup", "command", "builtin", "exec", "sudo", "doas", "&", ".":
+		name := base(w)
+		valueFlags, ok := wrapperValueFlags[name]
+		if !ok {
+			break
+		}
+		ws = ws[1:]
+		for len(ws) > 0 && strings.HasPrefix(ws[0], "-") && len(ws[0]) > 1 {
+			f := ws[0]
 			ws = ws[1:]
-			for len(ws) > 0 && strings.HasPrefix(ws[0], "-") {
+			if f == "--" {
+				break
+			}
+			if name == "env" && (f == "-S" || f == "--split-string") && len(ws) > 0 {
+				// env -S 'cmd args': the value is the command line.
+				ws = append(splitWords(ws[0]), ws[1:]...)
+				break
+			}
+			if takesValue(f, valueFlags) && len(ws) > 0 {
 				ws = ws[1:]
 			}
-			continue
 		}
-		break
+		if name == "timeout" && len(ws) > 0 {
+			ws = ws[1:] // the duration
+		}
 	}
+	return ws
+}
+
+// takesValue reports whether option f (possibly a cluster like -Eu)
+// consumes the next word.
+func takesValue(f string, valueFlags []string) bool {
+	if strings.Contains(f, "=") {
+		return false
+	}
+	if strings.HasPrefix(f, "--") {
+		return in(f, valueFlags...)
+	}
+	// -u, or a cluster whose last letter takes a value (-Eu). A value
+	// letter in the middle has its value attached (-uroot).
+	for k := 1; k < len(f); k++ {
+		if in("-"+string(f[k]), valueFlags...) {
+			return k == len(f)-1
+		}
+	}
+	return false
+}
+
+func splitWords(line string) []string {
+	var out []string
+	for _, s := range Parse(line).Segments {
+		out = append(out, s.Words...)
+	}
+	return out
+}
+
+// Name returns the command name of a segment with any leading variable
+// assignments, wrappers and folder prefix removed, lower-cased, without
+// .exe, .cmd or .bat. The remaining arguments are returned too.
+func (s Segment) Name() (string, []string) {
+	ws := s.Command()
 	if len(ws) == 0 {
 		return "", nil
 	}
@@ -236,7 +399,10 @@ func base(w string) string {
 		w = w[i+1:]
 	}
 	w = strings.ToLower(w)
-	return strings.TrimSuffix(w, ".exe")
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		w = strings.TrimSuffix(w, ext)
+	}
+	return w
 }
 
 func min(a, b int) int {
