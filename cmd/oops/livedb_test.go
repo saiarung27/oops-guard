@@ -155,11 +155,13 @@ func TestLivePostgresMigrationThroughHook(t *testing.T) {
 	for _, agent := range []string{"claude", "codex"} {
 		dec, reason := hookDecision(t, e, agent, "npx prisma migrate deploy")
 		if dec == "" || !strings.Contains(reason, "runs database migrations") || !strings.Contains(reason, "backed it up first") ||
-			!strings.Contains(reason, "tables the migration creates stay") {
+			!strings.Contains(reason, "tables the migration creates stay") || !strings.Contains(reason, ":xxxxx@") {
 			t.Errorf("%s: %q %q", agent, dec, reason)
 		}
 		if u, err := url.Parse(db); err == nil {
-			if pw, ok := u.User.Password(); ok && pw != "" && strings.Contains(reason, pw) {
+			// CI's password is "oops", which is also the tool's name, so
+			// look for it where a URL would carry it.
+			if pw, ok := u.User.Password(); ok && pw != "" && strings.Contains(reason, ":"+pw+"@") {
 				t.Errorf("%s: password in the question", agent)
 			}
 		}
