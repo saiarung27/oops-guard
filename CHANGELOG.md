@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Stops and asks before commands whose effects live outside the project and can't be undone locally: `git push` (force pushes called out), package and image publishes (npm, pnpm, yarn, bun, Cargo, PyPI tools, RubyGems, Docker and Podman, Helm, NuGet, Maven, Gradle, pub.dev, Hex, JSR and more) and database migrations (Prisma, Rails, Django, Laravel, Alembic, Knex, Sequelize, TypeORM, Drizzle, Flyway, Liquibase, diesel, sqlx, dbmate, goose, golang-migrate, Atlas, Supabase, Ecto, sqitch, EF Core and more). Migrations are backed up first; one on a SQLite file or a local server then goes ahead.
+- Finds them in chains, `sh -c`, `cmd /c`, `pwsh -Command`, `npx` and other launchers, `sudo`/`env` prefixes, `$(...)`, `package.json` scripts and shell scripts in the project. Dry runs and quoted text don't ask.
+- New settings: `OOPS_REMOTE`, `OOPS_REMOTE_ALLOW`, `OOPS_MIGRATIONS`.
+- One question now covers everything a command would do that oops can't undo (deletions outside the project included), and Codex, Cursor and Gemini CLI are told the exact setting that allows it.
+- The command parser understands here-documents and here-strings (their text is no longer read as commands) and wrapper options such as `sudo -u user`, `nice -n 10` and `timeout 60`.
+- The event log stores commands with passwords and tokens masked, like everything else oops saves.
+
 ## 0.1.0 (2026-12-11)
 
 First public release.

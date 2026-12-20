@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 )
 
 // Agents oops can hook into.
@@ -67,7 +68,11 @@ func Render(agent string, d Decision, w io.Writer) int {
 	// agents, block and tell the model to get the human's go-ahead.
 	if act == "ask" && agent != "claude" {
 		act = "deny"
-		d.Reason += " Blocked by oopsguard: ask the user to run this command themselves if they want it, or to set OOPS_OUTSIDE=allow / OOPS_DB=off for this session."
+		d.Reason += " Blocked by oopsguard: ask the user to run this command themselves if they want it"
+		if len(d.Settings) > 0 {
+			d.Reason += ", or to set " + strings.Join(d.Settings, " and ") + " for this session"
+		}
+		d.Reason += "."
 	}
 	enc := json.NewEncoder(w)
 	switch agent {

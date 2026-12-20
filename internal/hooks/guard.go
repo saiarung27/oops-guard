@@ -14,6 +14,7 @@ import (
 	"github.com/saiarung27/oops-guard/internal/classify"
 	"github.com/saiarung27/oops-guard/internal/dbguard"
 	"github.com/saiarung27/oops-guard/internal/project"
+	"github.com/saiarung27/oops-guard/internal/redact"
 	"github.com/saiarung27/oops-guard/internal/store"
 )
 
@@ -31,6 +32,9 @@ type Decision struct {
 	Reason string
 	// Notes are printed to stderr for the human (and logs).
 	Notes []string
+	// Settings names the settings that stop this question
+	// ("OOPS_OUTSIDE=allow"), for agents that can't ask.
+	Settings []string
 }
 
 // DumpKeep is how many database backups to keep per project.
@@ -88,28 +92,59 @@ func Guard(in Input, o Options) Decision {
 	}
 
 	// 2. Databases.
+	var backup *dbBackup
 	if getenv(o.Env, "OOPS_DB") != "off" {
 		if risk := dbguard.Detect(cmd); risk != nil {
-			if dd := guardDB(o, in, cmd, cwd, root, risk); dd != nil {
-				return mergeNotes(*dd, d)
+			b := backupDB(o, in, cmd, cwd, root, risk.Engine, risk.Reason)
+			if b.err != nil {
+				return mergeNotes(Decision{Action: "ask", Settings: []string{"OOPS_DB=off"}, Reason: fmt.Sprintf(
+					"This command can destroy database data (%s), and oops couldn't back the database up first: %s. Approve only if you're sure; you won't be able to undo it with oops.",
+					risk.Reason, b.err)}, d)
 			}
+			backup = &b
 			d.Notes = append(d.Notes, "oops: backed up the database before: "+risk.Reason)
 		}
 	}
 
-	// 3. Deletions outside the project can't be undone by the snapshot.
+	// 3. Pushes, publishes and migrations happen outside the project, and
+	// 4. deletions outside the project can't be undone by the snapshot.
+	// Both ask; one question covers everything the command would do.
+	q := question{}
+	remoteQuestions(o, in, cmd, cwd, root, backup, &d, &q)
 	if mode := getenv(o.Env, "OOPS_OUTSIDE"); mode != "allow" {
 		if out := classify.Outside(cmd, cwd, root); len(out) > 0 {
-			act := "ask"
-			if mode == "deny" {
-				act = "deny"
-			}
-			return mergeNotes(Decision{Action: act, Reason: fmt.Sprintf(
+			q.add(mode == "deny", "OOPS_OUTSIDE=allow", fmt.Sprintf(
 				"oops can only undo changes inside %s. This command deletes, moves or overwrites %s, which oops can't bring back. Only approve it if you're sure.",
-				root, strings.Join(shorten(out), ", "))}, d)
+				root, strings.Join(shorten(out), ", ")))
 		}
 	}
+	if len(q.reasons) > 0 {
+		return mergeNotes(q.decision(), d)
+	}
 	return d
+}
+
+// question collects the reasons to stop before a command.
+type question struct {
+	reasons  []string
+	deny     bool
+	settings []string
+}
+
+func (q *question) add(deny bool, setting, reason string) {
+	q.reasons = append(q.reasons, reason)
+	q.deny = q.deny || deny
+	if setting != "" && !contains(q.settings, setting) {
+		q.settings = append(q.settings, setting)
+	}
+}
+
+func (q *question) decision() Decision {
+	act := "ask"
+	if q.deny {
+		act = "deny"
+	}
+	return Decision{Action: act, Reason: strings.Join(q.reasons, "\n\n"), Settings: q.settings}
 }
 
 func mergeNotes(d, from Decision) Decision {
@@ -155,30 +190,32 @@ func skippedNote(skipped []string) string {
 	return fmt.Sprintf("oops: %d file(s) not in this snapshot, so oops can't bring them back: %s%s", len(skipped), strings.Join(shown, "; "), more)
 }
 
-func guardDB(o Options, in Input, cmd, cwd, root string, risk *dbguard.Risk) *Decision {
-	block := func(why string) *Decision {
-		return &Decision{Action: "ask", Reason: fmt.Sprintf(
-			"This command can destroy database data (%s), and oops couldn't back the database up first: %s. Approve only if you're sure; you won't be able to undo it with oops.",
-			risk.Reason, why)}
-	}
-	t, err := dbguard.Resolve(cmd, cwd, root, risk.Engine, o.Env)
+// dbBackup is the result of backing up a command's database.
+type dbBackup struct {
+	target *dbguard.Target
+	dump   *dbguard.Dump
+	err    error
+}
+
+func backupDB(o Options, in Input, cmd, cwd, root, engine, reason string) dbBackup {
+	t, err := dbguard.Resolve(cmd, cwd, root, engine, o.Env)
 	if err != nil {
-		return block(err.Error())
+		return dbBackup{err: err}
 	}
-	if risk.Engine != "" && t.Engine != risk.Engine {
-		return block(fmt.Sprintf("the command looks like %s but the project's database is %s", risk.Engine, t.Engine))
+	if engine != "" && t.Engine != engine {
+		return dbBackup{target: t, err: fmt.Errorf("the command looks like %s but the project's database is %s", engine, t.Engine)}
 	}
 	s, err := store.Open(o.Home, root)
 	if err != nil {
-		return block(err.Error())
+		return dbBackup{target: t, err: err}
 	}
-	dp, err := dbguard.TakeDump(filepath.Join(s.Dir, "db"), t, cmd, risk.Reason)
+	dp, err := dbguard.TakeDump(filepath.Join(s.Dir, "db"), t, cmd, reason)
 	if err != nil {
-		return block(err.Error())
+		return dbBackup{target: t, err: err}
 	}
-	logEvent(s.Dir, map[string]any{"event": "db_dump", "agent": in.Agent, "command": cmd, "dump": dp.Seq, "target": dp.Target})
+	logEvent(s.Dir, map[string]any{"event": "db_dump", "agent": in.Agent, "command": redact.Command(cmd), "dump": dp.Seq, "target": dp.Target})
 	_, _ = dbguard.PruneDumps(filepath.Join(s.Dir, "db"), DumpKeep, time.Duration(store.KeepDays)*24*time.Hour)
-	return nil
+	return dbBackup{target: t, dump: dp}
 }
 
 func logEvent(dir string, ev map[string]any) {
@@ -211,4 +248,13 @@ func getenv(env []string, k string) string {
 		}
 	}
 	return ""
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
 }

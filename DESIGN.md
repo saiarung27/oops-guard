@@ -10,11 +10,12 @@ This document explains what oopsguard (command: `oops`) protects against, how it
 
 - *Deletions outside the project.* oops can't snapshot your whole disk. It parses the command for paths that `rm`, `mv`, `Remove-Item`, `find -delete`, `rsync --delete`, `dd of=`, redirects and similar would touch, and asks before any that resolve outside the project (temp folders excepted). A command that hides its targets (a script, `eval`, `xargs` fed by another program) can't be seen.
 - *Databases.* Covered when oops can find the database and has the dump tool. Detection is pattern-based (section 6), so a destructive statement built at runtime inside a program isn't seen.
+- *Pushes, publishes and migrations.* oops can't undo a `git push`, a package or image publish, or a migration on a shared database, so it asks before the ones it recognizes (section 6a). It can't see one that a program does from inside its own code.
 
 **Out of scope:**
 
 - *A malicious agent or prompt injection trying to evade oops.* A determined attacker can edit the hook config, delete `~/.local/share/oops`, or do its damage through a channel oops doesn't watch (file edit tools, network calls). oops is a seatbelt, not a sandbox; use the agent's sandboxing for hostile code.
-- *Side effects outside the machine:* pushes, deploys, API calls, emails, payments.
+- *Undoing side effects outside the machine:* pushes, publishes, deploys, API calls, emails, payments. oops asks before the pushes, publishes and migrations it recognizes; it can't take them back.
 - *Edits made through the agent's own file-editing tools* (not the shell). These are usually small and reviewable, and most agents already have checkpoints for them. Shell commands are where the large, silent damage happens. A future version can hook file edit tools too.
 - *Disk failure.* Snapshots are on the same disk. Use real backups.
 
@@ -24,7 +25,7 @@ Each agent runs `oops hook <agent>` before a shell command, sending JSON on stdi
 
 1. Finds the project root: the nearest folder above the working folder containing `.git`, otherwise the working folder. If that's `/` or the user's home folder, it doesn't snapshot (that would be enormous) and leaves a note.
 2. Skips commands that can't change files. A small shell parser splits the line into commands (`;`, `&&`, `||`, `|`, subshells), strips wrappers (`env`, `sudo`, `time`, `nohup`...) and checks each command against an allow-list of read-only programs, with argument checks for programs that are sometimes read-only (`git status` yes, `git checkout` no; `find` yes, `find -delete` no; `sed` yes, `sed -i` no). Any output redirection, command substitution or unknown program means "might write", and the snapshot happens. The parser only needs to be right in one direction: calling a read-only command "might write" costs ~85 ms; the reverse would lose data, so the list is deliberately short.
-3. Takes the snapshot, takes a database backup if needed, and checks for deletions outside the project.
+3. Takes the snapshot, takes a database backup if needed, and checks for effects it can't undo: deletions outside the project, pushes, publishes and migrations. All of these go into one question.
 4. Answers in the agent's format. When oops is happy it outputs nothing (or `{}` for Gemini), so the agent's own permission rules still apply: oops never auto-approves anything.
 
 **Fail open, loudly.** If oops itself fails (store unwritable, disk full), the command is allowed and a note goes to stderr, which the agents show. Blocking the user's work because the safety net broke would make people uninstall it. `OOPS_STRICT=1` flips this.
@@ -102,6 +103,34 @@ A restore:
 
 **Tested:** a real Postgres 16 `DROP DATABASE` → backup → restore round trip, and SQLite end to end. MySQL and Mongo paths are implemented but only tested for argument construction and failure handling, not against a live server.
 
+## 6a. Pushes, publishes and migrations
+
+Some commands change things on another machine: `git push` changes a remote, `npm publish` puts a version on a registry that usually can never be reused, `prisma migrate deploy` changes a database that other people and running apps use. No local snapshot can undo those, so oops treats them like a database it can't back up: it stops and asks (Claude Code), or blocks with an explanation that names the setting to allow it (Codex, Cursor and Gemini CLI). The message says what the command does and why oops can't take it back.
+
+**Reading the command.** Detection works on the parsed command (section 2), never on raw text, so `echo "git push"`, `git commit -m "npm publish"` and a here-document's body are text, not commands. It looks through:
+
+- chains and pipes (`;`, `&&`, `||`, `|`, newlines), command substitution (`$(...)`, backticks, `<(...)`);
+- prefixes and wrappers with their options: `FOO=1`, `env -u X -C dir`, `env -S '...'`, `sudo -u deploy`, `nice -n 10`, `timeout 60`, `nohup`, `time`, `command`, `exec`;
+- shells and launchers: `sh -c`/`bash -lc`/`zsh -c`/`fish -c`, `bash <<EOF`, `cmd /c`, `powershell -Command` and `-EncodedCommand`, `npx`/`bunx`/`pnpm exec`/`yarn dlx`/`npm exec`, `pnpm <bin>`/`yarn <bin>`, `uv run`/`uvx`/`poetry run`/`pipx run`, `bundle exec`, `python -m`, `python manage.py`, `php artisan`, `dotenv --`, `op run --`, `doppler run --`, `mise exec --`, `direnv exec`;
+- `npm run X`, `yarn X`, `pnpm X` and `bun run X`: the script in the nearest `package.json` (inside the project), with its `pre` and `post` scripts;
+- shell scripts the command runs (`./deploy.sh`, `bash scripts/release`), when they're text files under 1 MB inside the project. Scripts outside the project aren't read.
+
+Nesting is bounded (8 levels, 10,000 simple commands), so a script that runs itself can't loop.
+
+**What it recognizes.** `git push` (and `git subtree push`), with force pushes (`-f`, `--force`, `--force-with-lease`, `--mirror`, `+refspec`) and deletions (`--delete`, `:branch`) described as such; about 40 publish commands across npm, Cargo, PyPI, RubyGems, container registries, Helm, NuGet, Maven, Gradle, pub.dev, Hex, JSR and editor marketplaces; and the forward and rollback commands of about 25 migration tools. Dry runs and help (`--dry-run`, `-n`, `--sql`, `--pretend`, `--plan`, `--create-only`, `--help`) are not effects. The lists are in `internal/classify/remote.go`; each entry has tests for what should and shouldn't ask.
+
+**Migrations get a backup first.** oops finds the database the same way as for destructive commands and backs it up once per command. Then:
+
+| Database | What oops does |
+|---|---|
+| SQLite file, or a server on localhost, a loopback address or a Unix socket, and the backup worked | Goes ahead with a note naming the backup. `oops db restore N` undoes the migration and nobody else is affected. |
+| Any other host, `+srv` cluster or several hosts | Asks. The backup exists, but restoring it later would also erase what others wrote since. |
+| Can't find the database, can't back it up, or `OOPS_DB=off` | Asks, and says why. |
+
+A tunnel or port forward on localhost looks local; `OOPS_MIGRATIONS=ask` makes every migration ask.
+
+**Settings.** `OOPS_REMOTE=allow|deny` turns the questions off or into blocks. `OOPS_REMOTE_ALLOW` lists kinds (`git-push`, `publish`, `migrate`) or tools (`npm`, `docker`, `prisma`...) that never ask; migrations are still backed up. Like the other settings, these are environment variables, so they can be set per shell, per project (direnv) or in the agent's own environment settings.
+
 ## 7. Storage and cleanup
 
 - Keep the newest `OOPS_KEEP` (200) snapshots per project, and nothing older than `OOPS_KEEP_DAYS` (14 days). The newest snapshot is never pruned.
@@ -128,6 +157,8 @@ A restore:
 ## 9. Testing
 
 - Unit tests for the parser, classifier, database detection and target resolution, manifest encoding.
+- Tables of pushes, publishes and migrations that must ask, and of near misses that must not (dry runs, `echo`, commit messages, here-documents, `git stash push`, `npm pack`, `publishToMavenLocal`, `migrate status`...), including chained, wrapped, nested-shell, encoded-PowerShell, `package.json` script and script-file forms. The fuzz test runs this detector too.
+- End-to-end: each agent's hook stops a push, a publish (direct and through an npm script) and a remote migration; a real `git push` to a real bare remote through `oops run` doesn't happen on "n" and does on "y"; a local SQLite migration is backed up and goes ahead.
 - Store tests for every failure mode above that can be simulated: interrupted restores, corrupt objects and manifests, symlink escapes, read-only files and folders, unreadable and oversized files, case-only renames, concurrent snapshots, 10,000-file folders.
 - End-to-end tests that build the binary, send each agent's real hook JSON, wreck the project and run `oops`; install into a fake home and run the installed hook command through a shell.
 - Database tests with live round trips against real Postgres, MySQL, MariaDB and MongoDB servers (CI runs all four as services and fails if any of these tests is skipped), both directly and through each agent's hook.
