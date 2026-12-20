@@ -137,3 +137,34 @@ func TestLiveMongoThroughHook(t *testing.T) {
 		func() string { return sh(`db.users.find().sort({_id: 1}).toArray().map(u => u.name).join(",")`) })
 	sh("db.dropDatabase()")
 }
+
+// A migration on a real Postgres server: oops backs it up, then asks,
+// because restoring a server backup leaves tables the migration creates.
+func TestLivePostgresMigrationThroughHook(t *testing.T) {
+	admin := os.Getenv("OOPS_PG_TEST_URL")
+	if admin == "" || firstOnPath("psql") == "" {
+		t.Skip("set OOPS_PG_TEST_URL to run")
+	}
+	liveRun(t, nil, "psql", admin, "-c", "DROP DATABASE IF EXISTS oops_mig")
+	liveRun(t, nil, "psql", admin, "-c", "CREATE DATABASE oops_mig")
+	defer liveRun(t, nil, "psql", admin, "-c", "DROP DATABASE IF EXISTS oops_mig")
+	db := strings.TrimSuffix(admin, "/postgres") + "/oops_mig"
+	liveRun(t, nil, "psql", db, "-c", "create table users(id int primary key)")
+	e := newEnv(t)
+	e.extra = []string{"DATABASE_URL=" + db}
+	for _, agent := range []string{"claude", "codex"} {
+		dec, reason := hookDecision(t, e, agent, "npx prisma migrate deploy")
+		if dec == "" || !strings.Contains(reason, "runs database migrations") || !strings.Contains(reason, "backed it up first") ||
+			!strings.Contains(reason, "tables the migration creates stay") {
+			t.Errorf("%s: %q %q", agent, dec, reason)
+		}
+		if u, err := url.Parse(db); err == nil {
+			if pw, ok := u.User.Password(); ok && pw != "" && strings.Contains(reason, pw) {
+				t.Errorf("%s: password in the question", agent)
+			}
+		}
+	}
+	if list, _, _ := e.oops(e.proj, "", "db", "list"); !strings.Contains(list, "#1") || !strings.Contains(list, "postgres") {
+		t.Fatalf("no backup listed:\n%s", list)
+	}
+}

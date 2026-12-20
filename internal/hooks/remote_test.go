@@ -45,7 +45,7 @@ func TestGuardAsksBeforePushAndPublish(t *testing.T) {
 		}
 		// The project path is the resolved root, which on macOS is under
 		// /private (the temp folder is a symlink there), so match its end.
-		if !strings.Contains(d.Reason, "oops only restores files in ") || !strings.Contains(d.Reason, filepath.Base(proj)+" and databases on this machine") {
+		if !strings.Contains(d.Reason, "oops restores files in ") || !strings.Contains(d.Reason, filepath.Base(proj)+" and its own database backups") {
 			t.Errorf("%q: the reason should say what oops can restore: %q", c.cmd, d.Reason)
 		}
 	}
@@ -78,7 +78,7 @@ func TestGuardRemoteFalsePositivesStaySilent(t *testing.T) {
 
 func TestGuardRemoteSettings(t *testing.T) {
 	proj, home := newProject(t)
-	if d := guardIn(t, proj, home, "git push", "OOPS_REMOTE=deny"); d.Action != "deny" {
+	if d := guardIn(t, proj, home, "git push", "OOPS_REMOTE=deny"); d.Action != "deny" || !strings.Contains(d.Reason, "Blocked because OOPS_REMOTE=deny") || strings.Contains(d.Reason, "Approve") {
 		t.Errorf("OOPS_REMOTE=deny: %+v", d)
 	}
 	if d := guardIn(t, proj, home, "git push && npm publish", "OOPS_REMOTE=allow"); d.Action != "" {
@@ -154,8 +154,8 @@ func TestGuardMigrations(t *testing.T) {
 	}
 	// OOPS_MIGRATIONS=ask asks even then, and names the backup.
 	d = guardIn(t, proj, home, "rails db:migrate", "OOPS_MIGRATIONS=ask")
-	if d.Action != "ask" || !strings.Contains(d.Reason, "oops db restore 3") {
-		t.Fatalf("OOPS_MIGRATIONS=ask: %+v", d)
+	if d.Action != "ask" || !strings.Contains(d.Reason, "oops db restore 3") || !strings.HasPrefix(d.Reason, "Check before this runs:") || strings.Contains(d.Reason, "can't") {
+		t.Fatalf("OOPS_MIGRATIONS=ask on SQLite should say the backup undoes it: %+v", d)
 	}
 	// OOPS_DB=off: no backup, so oops can't undo it: ask.
 	d = guardIn(t, proj, home, "alembic upgrade head", "OOPS_DB=off")

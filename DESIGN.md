@@ -123,11 +123,12 @@ Nesting is bounded (8 levels, 10,000 simple commands), so a script that runs its
 
 | Database | What oops does |
 |---|---|
-| SQLite file, or a server on localhost, a loopback address or a Unix socket, and the backup worked | Goes ahead with a note naming the backup. `oops db restore N` undoes the migration and nobody else is affected. |
-| Any other host, `+srv` cluster or several hosts | Asks. The backup exists, but restoring it later would also erase what others wrote since. |
+| SQLite file, and the backup worked | Goes ahead with a note naming the backup. `oops db restore N` puts the whole file back, which undoes the migration exactly. |
+| A server on this machine (localhost, loopback, Unix socket) | Asks. The backup exists, but `oops db restore` puts back only the tables in it (`pg_restore --clean`, `mysqldump`'s `DROP TABLE`), so tables the migration created stay. |
+| A server anywhere else, a `+srv` cluster or several hosts | Asks, for the same reason, and because restoring would also erase what others wrote since. |
 | Can't find the database, can't back it up, or `OOPS_DB=off` | Asks, and says why. |
 
-A tunnel or port forward on localhost looks local; `OOPS_MIGRATIONS=ask` makes every migration ask.
+`OOPS_MIGRATIONS=ask` makes SQLite migrations ask too. SQLite URLs follow SQLAlchemy's convention (`sqlite:///app.db` is relative to the project, `sqlite:////abs/app.db` absolute) and `file:` URLs RFC 8089.
 
 **Settings.** `OOPS_REMOTE=allow|deny` turns the questions off or into blocks. `OOPS_REMOTE_ALLOW` lists kinds (`git-push`, `publish`, `migrate`) or tools (`npm`, `docker`, `prisma`...) that never ask; migrations are still backed up. Like the other settings, these are environment variables, so they can be set per shell, per project (direnv) or in the agent's own environment settings.
 
@@ -158,7 +159,7 @@ A tunnel or port forward on localhost looks local; `OOPS_MIGRATIONS=ask` makes e
 
 - Unit tests for the parser, classifier, database detection and target resolution, manifest encoding.
 - Tables of pushes, publishes and migrations that must ask, and of near misses that must not (dry runs, `echo`, commit messages, here-documents, `git stash push`, `npm pack`, `publishToMavenLocal`, `migrate status`...), including chained, wrapped, nested-shell, encoded-PowerShell, `package.json` script and script-file forms. The fuzz test runs this detector too.
-- End-to-end: each agent's hook stops a push, a publish (direct and through an npm script) and a remote migration; a real `git push` to a real bare remote through `oops run` doesn't happen on "n" and does on "y"; a local SQLite migration is backed up and goes ahead.
+- End-to-end: each agent's hook stops a push, a publish (direct and through an npm script) and a remote migration; a real `git push` to a real bare remote through `oops run` doesn't happen on "n" and does on "y"; a local SQLite migration is backed up and goes ahead; against a real Postgres server (CI service), a migration is backed up and then asks.
 - Store tests for every failure mode above that can be simulated: interrupted restores, corrupt objects and manifests, symlink escapes, read-only files and folders, unreadable and oversized files, case-only renames, concurrent snapshots, 10,000-file folders.
 - End-to-end tests that build the binary, send each agent's real hook JSON, wreck the project and run `oops`; install into a fake home and run the installed hook command through a shell.
 - Database tests with live round trips against real Postgres, MySQL, MariaDB and MongoDB servers (CI runs all four as services and fails if any of these tests is skipped), both directly and through each agent's hook.
