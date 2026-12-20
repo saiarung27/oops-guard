@@ -91,7 +91,8 @@ func Resolve(cmd, cwd, root, hint string, env []string) (*Target, error) {
 
 	// 1. A URL written in the command.
 	if m := urlRe.FindString(cmd); m != "" {
-		return fromURL(m, "the command")
+		t, err := fromURL(m, "the command")
+		return relativeTo(t, cwd), err
 	}
 	words := words(cmd)
 	// 2. Client flags.
@@ -112,7 +113,7 @@ func Resolve(cmd, cwd, root, hint string, env []string) (*Target, error) {
 		if v := envs[k]; v != "" {
 			t, err := fromURL(v, k)
 			if err == nil && (hint == "" || hint == t.Engine) {
-				return t, nil
+				return relativeTo(t, root), nil
 			}
 		}
 	}
@@ -146,6 +147,14 @@ func Resolve(cmd, cwd, root, hint string, env []string) (*Target, error) {
 	return nil, fmt.Errorf("couldn't tell which database this command touches")
 }
 
+// relativeTo makes a relative SQLite path absolute against dir.
+func relativeTo(t *Target, dir string) *Target {
+	if t != nil && t.Engine == "sqlite" && t.Path != "" && !filepath.IsAbs(t.Path) && dir != "" {
+		t.Path = filepath.Clean(filepath.Join(dir, t.Path))
+	}
+	return t
+}
+
 func words(cmd string) []string {
 	var ws []string
 	for _, s := range classify.Parse(cmd).Segments {
@@ -168,9 +177,22 @@ func fromURL(raw, source string) (*Target, error) {
 	case "mongodb", "mongodb+srv":
 		return &Target{Engine: "mongo", URL: raw, Source: source}, nil
 	case "file", "sqlite", "sqlite3":
-		p := strings.TrimPrefix(strings.TrimPrefix(raw, u.Scheme+":"), "//")
+		p := raw[len(u.Scheme)+1:]
 		if i := strings.IndexByte(p, '?'); i >= 0 {
 			p = p[:i]
+		}
+		if strings.EqualFold(u.Scheme, "file") {
+			// file:///abs/path (RFC 8089) or file:./dev.db (Prisma, relative).
+			p = strings.TrimPrefix(p, "//")
+			if len(p) > 3 && p[0] == '/' && p[2] == ':' { // file:///C:/x on Windows
+				p = p[1:]
+			}
+		} else if strings.HasPrefix(p, "///") {
+			// SQLAlchemy, Django, Flask: sqlite:///app.db is relative to the
+			// working folder, sqlite:////abs/app.db is absolute.
+			p = p[3:]
+		} else {
+			p = strings.TrimPrefix(p, "//")
 		}
 		return &Target{Engine: "sqlite", Path: p, Source: source}, nil
 	}

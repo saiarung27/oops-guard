@@ -91,13 +91,13 @@ Every command takes `-C DIR` to act on another folder, including one that was de
 - **Pushes, publishes and migrations.** Some commands change things that live on another machine, so no snapshot can bring them back. oopsguard stops and asks before:
   - `git push`, including force pushes (`--force`, `--force-with-lease`, `+branch`), `--mirror` and deleting remote branches;
   - package and image publishes: `npm`/`pnpm`/`yarn`/`bun publish`, `npm unpublish`, `cargo publish`/`yank`, `twine upload`, `uv`/`poetry`/`flit`/`hatch`/`pdm publish`, `gem push`, `docker`/`podman push` and `docker buildx build --push`, `helm push`, `dotnet nuget push`, `mvn deploy`, `gradle publish`, `dart pub publish`, `mix hex.publish`, `deno publish`, `vsce publish`, `lerna`/`changeset publish`, `semantic-release` and others;
-  - database migrations: `prisma migrate deploy`/`dev` and `db push`, `rails db:migrate`/`db:rollback`, `manage.py migrate`, `artisan migrate`, `alembic upgrade`/`downgrade`, `knex`, `sequelize`, `typeorm`, `drizzle-kit`, `flyway`, `liquibase`, `diesel`, `sqlx`, `dbmate`, `goose`, `golang-migrate`, `atlas`, `supabase db push`, `ecto`, `sqitch`, `dotnet ef database update` and others. oopsguard backs the database up first. If it's a SQLite file or a server on this machine, the backup undoes the migration, so it goes ahead without a question; a shared or remote database, or one oopsguard can't find or back up, gets the question.
+  - database migrations: `prisma migrate deploy`/`dev` and `db push`, `rails db:migrate`/`db:rollback`, `manage.py migrate`, `artisan migrate`, `alembic upgrade`/`downgrade`, `knex`, `sequelize`, `typeorm`, `drizzle-kit`, `flyway`, `liquibase`, `diesel`, `sqlx`, `dbmate`, `goose`, `golang-migrate`, `atlas`, `supabase db push`, `ecto`, `sqitch`, `dotnet ef database update` and others. oopsguard backs the database up first. On a SQLite file, restoring that backup puts the whole file back, so the migration goes ahead without a question. On a database server (local or remote) it still asks, because `oops db restore` puts back the tables in the backup but leaves tables the migration created, and on a shared server it would also erase other people's writes. It asks too when it can't find or back up the database.
 
   It finds these inside chains and wrappers (`npm test && git push`, `sh -c '...'`, `sudo -u deploy ...`, `npx`, `uv run`, `bundle exec`, `$(...)`), in the `package.json` script that `npm run release` runs, and in shell scripts inside the project (`./deploy.sh`). Dry runs (`git push --dry-run`, `npm publish --dry-run`, `alembic upgrade --sql`) and words that are only text (`echo "git push"`, a commit message) don't ask. The question says what the command does and why oopsguard can't take it back:
 
   ```text
   oops can't undo this: `git push --force origin main` force-pushes to origin, replacing its history. Commits it overwrites on the remote may be lost for good, and anyone who already pulled them is affected.
-  oops only restores files in /home/you/app and databases on this machine that it backed up. Approve only if you meant to do this.
+  oops restores files in /home/you/app and its own database backups; it can't take back what this does elsewhere. Approve only if you meant to do this.
   ```
 
 The details, including the threat model and what happens when things fail, are in [DESIGN.md](DESIGN.md).
@@ -174,7 +174,7 @@ Honest limits, so you know when not to rely on it:
 | `OOPS_OUTSIDE` | ask | `allow` or `deny` for deletions outside the project |
 | `OOPS_REMOTE` | ask | `allow` or `deny` for pushes, publishes and migrations |
 | `OOPS_REMOTE_ALLOW` | none | Never ask about these, comma-separated: `git-push`, `publish`, `migrate`, or a tool name (`npm`, `docker`, `cargo`, `prisma`, `alembic`...) |
-| `OOPS_MIGRATIONS` | auto | `ask` also asks before migrations on a database on this machine (for a tunnel or port forward on localhost to a shared database) |
+| `OOPS_MIGRATIONS` | auto | `ask` also asks before migrations on a SQLite file |
 | `OOPS_STRICT` | off | `1` blocks commands when a snapshot fails |
 | `OOPS_DISABLE` | off | `1` turns oopsguard off |
 

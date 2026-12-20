@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -300,6 +301,33 @@ func TestMaskURLUnparseable(t *testing.T) {
 	for _, raw := range []string{"postgres://u:pa%ss@h/db", "mysql://root:a#b@127.0.0.1:3306/x", "postgres://u:p@ss@h/db"} {
 		if m := MaskURL(raw); strings.Contains(m, "ss@") && strings.Contains(m, "pa%") || strings.Contains(m, "a#b") || strings.Contains(m, "p@ss") {
 			t.Errorf("MaskURL(%q) = %q", raw, m)
+		}
+	}
+}
+
+// SQLite URLs in DATABASE_URL: SQLAlchemy/Django/Flask's sqlite:///app.db is
+// relative (four slashes for an absolute path); file: URLs follow RFC 8089.
+func TestResolveSQLiteURLs(t *testing.T) {
+	root := t.TempDir()
+	abs := filepath.Join(t.TempDir(), "abs.db")
+	absSlash := filepath.ToSlash(abs)
+	if !strings.HasPrefix(absSlash, "/") {
+		absSlash = "/" + absSlash // file:///C:/x on Windows
+	}
+	cases := map[string]string{
+		"sqlite:///app.db":          filepath.Join(root, "app.db"),
+		"sqlite:///data/app.db?x=1": filepath.Join(root, "data", "app.db"),
+		"sqlite3:///app.db":         filepath.Join(root, "app.db"),
+		"file:./dev.db":             filepath.Join(root, "dev.db"),
+		"file:" + "//" + absSlash:   abs,
+	}
+	if runtime.GOOS != "windows" {
+		cases["sqlite:///"+abs] = abs // sqlite:////abs/path
+	}
+	for u, want := range cases {
+		tg, err := Resolve("alembic upgrade head", root, root, "", []string{"DATABASE_URL=" + u})
+		if err != nil || tg.Engine != "sqlite" || filepath.Clean(tg.Path) != filepath.Clean(want) {
+			t.Errorf("%s: got %+v %v, want %s", u, tg, err, want)
 		}
 	}
 }
