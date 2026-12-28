@@ -100,7 +100,7 @@ Every command takes `-C DIR` to act on another folder, including one that was de
   oops restores files in /home/you/app and its own database backups; it can't take back what this does elsewhere. Approve only if you meant to do this.
   ```
 
-The details, including the threat model and what happens when things fail, are in [DESIGN.md](DESIGN.md).
+More: [how it works](docs/how-it-works.md) · [threat model and limits](docs/threat-model.md) · [FAQ](docs/faq.md) · [DESIGN.md](DESIGN.md) for full design and failure behavior.
 
 ## Speed
 
