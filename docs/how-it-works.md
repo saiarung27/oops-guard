@@ -19,6 +19,6 @@
   oops restores files in /home/you/app and its own database backups; it can't take back what this does elsewhere. Approve only if you meant to do this.
   ```
 
-The details, including the threat model and what happens when things fail, are in [DESIGN.md](DESIGN.md).
+The details, including the threat model and what happens when things fail, are in [DESIGN.md](../DESIGN.md).
 
 See also [DESIGN.md](../DESIGN.md) for the full design and failure behavior.
